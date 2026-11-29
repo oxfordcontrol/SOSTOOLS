@@ -16,9 +16,9 @@ function [sos,info] = sossolve(sos,options)
 %   SOLVER_OPT.params.MSK_DPAR_INTPNT_CO_TOL_NEAR_REL = 1e4;
 % (names and values as in the MOSEK manual); its other fields, such as
 % tol and alg, are not MOSEK parameters and are not passed.
-% SOLVER_OPT.rescale_b (true by default) divides the right-hand side b of
-% the SDP by its norm before the solve if that norm is below 1, and scales
-% the solution back after; set it to false to pass b to the solver unscaled.
+% SOLVER_OPT.rescale_b divides the right-hand side b of the SDP by its norm
+% before the solve and scales the solution back after: always if true, never
+% if false, and by default ('auto') only if that norm is below 1.
 %
 % The default values for solvers is 'SeDuMi' with parameter ALG = 2, which
 % uses the xz-linearization in the corrector and parameter tol =1e-9. See
@@ -99,6 +99,8 @@ function [sos,info] = sossolve(sos,options)
 %                   back after, for b with small strict-positivity margins.
 % 11/28/2026 - DJ - Pass params.MSK_* to MOSEK, naming unknown ones; scale b
 %                   only if ||b|| < 1 and rescale_b (default true), undone after.
+% 11/29/2026 - DJ - rescale_b = true scales b for any ||b||; the default
+%                   'auto' scales only if ||b|| < 1.
 
 % Record whether the caller supplied solver parameters.
 user_params = (nargin>=2) && isfield(options,'params');                     % MMP, 08/23/2026
@@ -169,8 +171,9 @@ else
 end
 
 % Scale b to unit norm before the solve unless options.rescale_b is false   % DJ, 11/28/2026
-if ~isfield(options,'rescale_b')
-    options.rescale_b = true;
+% (by default 'auto': only if ||b|| < 1)
+if ~isfield(options,'rescale_b') || strcmpi(options.rescale_b,'auto')
+    options.rescale_b = 'auto';                                             % DJ, 11/29/2026
 elseif (islogical(options.rescale_b) || isnumeric(options.rescale_b)) && isscalar(options.rescale_b)
     options.rescale_b = options.rescale_b~=0;
 elseif any(strcmpi(options.rescale_b,{'on','true','1'}))
@@ -178,8 +181,8 @@ elseif any(strcmpi(options.rescale_b,{'on','true','1'}))
 elseif any(strcmpi(options.rescale_b,{'off','false','0'}))
     options.rescale_b = false;
 else
-    warning("options.rescale_b should be either true or false; using true.");
-    options.rescale_b = true;
+    warning("options.rescale_b should be true, false or 'auto'; using 'auto'.");
+    options.rescale_b = 'auto';
 end
 
 %whenever nargin>=2 options are overwritten
@@ -219,12 +222,13 @@ end;
 
 % Scale b to unit norm: with small strict-positivity margins (||b|| ~ 1e-5
 % against an O(1) solution) solvers stop short on A*x = b. b -> b/t scales
-% the argmin by 1/t, undone after the solve; the dual never sees b. A b with
-% ||b|| >= 1 is left as is: dividing it loosens the objective (sosdemo3).
+% the argmin by 1/t, undone after the solve; the dual never sees b. By
+% default ('auto') a b with ||b|| >= 1 is left as is: dividing it loosens the
+% objective (sosdemo3).
 bscl = 1;                                                                   % MMP, 09/12/2026
-if options.rescale_b
+if ~isequal(options.rescale_b,false)                                        % DJ, 11/29/2026
     bscl = norm(b);
-    if bscl==0 || ~isfinite(bscl) || bscl>1,  bscl = 1;  end                % DJ, 11/28/2026
+    if bscl==0 || ~isfinite(bscl) || (ischar(options.rescale_b) && bscl>1),  bscl = 1;  end
     b_orig = b;                     % restores b exactly
 end
 b = b/bscl;
@@ -702,7 +706,7 @@ end
 
 % Undo the scaling of b: the primal scales back with it; the dual y and     % DJ, 11/28/2026
 % the slack c-At*y never saw b.
-if options.rescale_b,   x = x*bscl;     b = b_orig;     end
+if ~isequal(options.rescale_b,false),   x = x*bscl;     b = b_orig;     end  % DJ, 11/29/2026
 
 disp([' ']);
 disp(['Residual norm: ' num2str(norm(At'*x-b))]);
