@@ -56,6 +56,8 @@ function prob = Sedumi2Mosek(A,b,c,K)
 
 % A Sedumi to Mosek converter
 % changed sparse construction for faster conversion, SS - 7/20/2021
+% 09/26/26 - MMP - Build bara per psd block from the block's nonzeros, not
+%   row by row (replaces the cellfun construction of SS, 7/20/2021);
 
 if (isfield(K,'q') && any(K.q>0)) || (isfield(K,'r') && any(K.r>0))
     error('K.q and K.r are supposed to be empty')
@@ -103,6 +105,8 @@ prob2.bara.subj=[];
 prob2.bara.subk=[];
 prob2.bara.subl=[];
 prob2.bara.val=[];
+% bara pieces per block, joined once after the loop                         % MMP, 09/26/2026
+Bi = cell(1,nsdpvar);  Bj = Bi;  Bk = Bi;  Bl = Bi;  Bv = Bi;
 for j=1:nsdpvar
     temp=mat(c(Kindex(j):(Kindex(j+1)-1)),K.s(j));
     [I,J,V] = find(tril(temp+temp')/2);
@@ -126,18 +130,33 @@ for j=1:nsdpvar
 %         clear I J V
 %     end
 
-%     cell implementation
-    
-    barAcell = num2cell((1:m)');
-    barAcell = cellfun(@(x) mat(A(x,Kindex(j):(Kindex(j+1)-1)),K.s(j)), barAcell, 'un',0);
-    [I, J, V] = cellfun(@(x) find(tril(x+x')/2), barAcell, 'un', 0);
-    idxI = num2cell((1:m)'); 
-    prob2.bara.subi = [prob2.bara.subi (cell2mat(cellfun(@(x,y) y*ones(length(x),1), I, idxI,'un',0)))'];
-    prob2.bara.subj = [prob2.bara.subj (cell2mat(cellfun(@(x) j*ones(length(x),1), I,'un',0)))'];
-    prob2.bara.subk = [prob2.bara.subk (cell2mat(I))'];
-    prob2.bara.subl = [prob2.bara.subl (cell2mat(J))'];
-    prob2.bara.val = [prob2.bara.val (cell2mat(V))'];
+    % Row i of A on block j is vec(X_i)'; bara holds the lower triangle of
+    % (X_i+X_i')/2 for all rows at once, i outer, column-major within X_i.
+    % Same operations and operand order as row by row, so bit-identical.
+    if m==0,  continue,  end        % no rows: nothing to add               % MMP, 09/26/2026
+    s = K.s(j);
+    [kk,ll] = find(tril(true(s)));  % lower triangle k>=l, column-major
+    Y = A(:,Kindex(j)-1+(ll-1)*s+kk) + A(:,Kindex(j)-1+(kk-1)*s+ll);
+    Y = (Y/2).';                    % transposed: find runs i outer
+    [p,ii,vv] = find(Y);
+    clear Y
+    kk = kk(p);  ll = ll(p);
+    kk = kk(:)'; ll = ll(:)'; ii = ii(:)'; vv = vv(:)';
+    Bi{j} = ii;
+    Bj{j} = j*ones(1,numel(ii));
+    % An empty block with s<=1 gives 0x0 pieces (skipped below), as before
+    if ~isempty(vv) || s>1
+        Bk{j} = kk;
+        Bl{j} = ll;
+        Bv{j} = vv;
+    end
 end
+% One horzcat per field: 0x0 pieces are skipped, 1x0 ones kept              % MMP, 09/26/2026
+prob2.bara.subi = [prob2.bara.subi Bi{:}];
+prob2.bara.subj = [prob2.bara.subj Bj{:}];
+prob2.bara.subk = [prob2.bara.subk Bk{:}];
+prob2.bara.subl = [prob2.bara.subl Bl{:}];
+prob2.bara.val = [prob2.bara.val Bv{:}];
 
 prob.bara = prob2.bara;
 
