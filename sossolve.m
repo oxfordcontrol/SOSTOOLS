@@ -11,6 +11,14 @@ function [sos,info] = sossolve(sos,options)
 % SOLVER_OPT.solver (name of the solver). This can be 'sedumi', 'sdpnal',
 % 'sdpnalplus', 'csdp', 'cdcs', 'sdpt3', 'sdpa'.
 % SOLVER_OPT.params (a structure containing solver-specific parameters)
+% For 'mosek', the fields of SOLVER_OPT.params whose names start with MSK_
+% are passed to MOSEK as parameters, e.g.
+%   SOLVER_OPT.params.MSK_DPAR_INTPNT_CO_TOL_NEAR_REL = 1e4;
+% (names and values as in the MOSEK manual); its other fields, such as
+% tol and alg, are not MOSEK parameters and are not passed.
+% SOLVER_OPT.rescale_b (true by default) divides the right-hand side b of
+% the SDP by its norm before the solve if that norm is below 1, and scales
+% the solution back after; set it to false to pass b to the solver unscaled.
 %
 % The default values for solvers is 'SeDuMi' with parameter ALG = 2, which
 % uses the xz-linearization in the corrector and parameter tol =1e-9. See
@@ -87,6 +95,10 @@ function [sos,info] = sossolve(sos,options)
 %                   exist('solver_options.params') is always false, so a
 %                   caller's options.params was overwritten by the CSDP
 %                   defaults. Branch on user_params instead.
+% 09/12/2026 - MMP - Scale b to unit norm before the solve and the primal
+%                   back after, for b with small strict-positivity margins.
+% 11/28/2026 - DJ - Pass params.MSK_* to MOSEK, naming unknown ones; scale b
+%                   only if ||b|| < 1 and rescale_b (default true), undone after.
 
 % Record whether the caller supplied solver parameters.
 user_params = (nargin>=2) && isfield(options,'params');                     % MMP, 08/23/2026
@@ -156,6 +168,20 @@ else
     options.simplify = false;
 end
 
+% Scale b to unit norm before the solve unless options.rescale_b is false   % DJ, 11/28/2026
+if ~isfield(options,'rescale_b')
+    options.rescale_b = true;
+elseif (islogical(options.rescale_b) || isnumeric(options.rescale_b)) && isscalar(options.rescale_b)
+    options.rescale_b = options.rescale_b~=0;
+elseif any(strcmpi(options.rescale_b,{'on','true','1'}))
+    options.rescale_b = true;
+elseif any(strcmpi(options.rescale_b,{'off','false','0'}))
+    options.rescale_b = false;
+else
+    warning("options.rescale_b should be either true or false; using true.");
+    options.rescale_b = true;
+end
+
 %whenever nargin>=2 options are overwritten
 if (nargin==3)
     error('Current SOSTOOLS version does not support call to sossolve with 3 arguments, see manual.');
@@ -190,6 +216,18 @@ end;
 
 % Processing all variables
 [At,b,K,RR] = processvars(sos,Atf,bf);
+
+% Scale b to unit norm: with small strict-positivity margins (||b|| ~ 1e-5
+% against an O(1) solution) solvers stop short on A*x = b. b -> b/t scales
+% the argmin by 1/t, undone after the solve; the dual never sees b. A b with
+% ||b|| >= 1 is left as is: dividing it loosens the objective (sosdemo3).
+bscl = 1;                                                                   % MMP, 09/12/2026
+if options.rescale_b
+    bscl = norm(b);
+    if bscl==0 || ~isfinite(bscl) || bscl>1,  bscl = 1;  end                % DJ, 11/28/2026
+    b_orig = b;                     % restores b exactly
+end
+b = b/bscl;
 
 % Objective function
 c = sparse(size(At,1),1);
@@ -340,7 +378,19 @@ elseif strcmp(lower(options.solver),'mosek')
     disp(['Size: ' num2str(size_At)]);
     disp([' ']);
     prob = Sedumi2Mosek(At',b,c,K);
-    [~,res] = mosekopt('minimize info',prob);
+    % Pass only the fields MSK_* of params to MOSEK: it rejects other
+    % names, such as the SeDuMi defaults tol and alg set above.
+    msk_names = fieldnames(pars);
+    msk_param = rmfield(pars,msk_names(~startsWith(msk_names,'MSK_')));
+    try
+        [~,res] = mosekopt('minimize info',prob,msk_param);                 % DJ, 11/28/2026
+    catch ME
+        % MOSEK returns no output for an unknown parameter: name it.
+        [~,rp] = mosekopt('param echo(0)');
+        bad = setdiff(fieldnames(msk_param),fieldnames(rp.param));
+        if isempty(bad),    rethrow(ME);    end
+        error('Unknown MOSEK parameter(s) in options.params: %s.',strjoin(bad,', '));
+    end
     [x,Y] = MosekSol2SedumiSol(K,res);
     y=Y(1:size(At,2));
     info=[];
@@ -649,6 +699,10 @@ elseif isfield(options,'frlib') && size_AT_solved(1) < size_At_full(1) %frlib ap
     c = c_full;
     K = K_full;
 end
+
+% Undo the scaling of b: the primal scales back with it; the dual y and     % DJ, 11/28/2026
+% the slack c-At*y never saw b.
+if options.rescale_b,   x = x*bscl;     b = b_orig;     end
 
 disp([' ']);
 disp(['Residual norm: ' num2str(norm(At'*x-b))]);
